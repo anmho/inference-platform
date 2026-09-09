@@ -1,0 +1,141 @@
+{
+  "annotations": { "list": [] },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "liveNow": true,
+  "panels": [
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "id": 1,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "max(inference_up{service=\"frontend\"})", "legendFormat": "frontend", "refId": "A" }],
+      "title": "Frontend health",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "green", "value": 1 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "id": 2,
+      "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "max(inference_up{service=\"engine\"})", "legendFormat": "engine", "refId": "A" }],
+      "title": "Worker health",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "id": 3,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "sum(rate(inference_rpc_requests_total[1m]))", "legendFormat": "rpc/s", "refId": "A" }],
+      "title": "Throughput",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "id": 4,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "sum(inference_active_generations) or vector(0)", "legendFormat": "frontend", "refId": "A" }, { "expr": "sum(inference_inflight_jobs) or vector(0)", "legendFormat": "worker", "refId": "B" }],
+      "title": "Active generations",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "id": 5,
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "sum(rate(inference_tokens_generated_total[1m]))", "legendFormat": "tokens/s", "refId": "A" }],
+      "title": "Token throughput",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "max": 1, "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 0.01 }, { "color": "red", "value": 0.05 }] } }, "overrides": [] },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "id": 6,
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false } },
+      "pluginVersion": "11.1.0",
+      "targets": [{ "expr": "(sum(rate(inference_rpc_requests_total{status!~\"2..\"}[5m])) or vector(0)) / clamp_min(sum(rate(inference_rpc_requests_total[5m])) or vector(0), 1e-9)", "legendFormat": "errors", "refId": "A" }],
+      "title": "Error rate",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "id": 7,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "sum by (rpc) (rate(inference_rpc_requests_total[1m]))", "legendFormat": "{{rpc}}", "refId": "A" }
+      ],
+      "title": "RPC throughput by method",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "id": 8,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum by (le, rpc) (rate(inference_rpc_duration_seconds_bucket[5m])))", "legendFormat": "p50 {{rpc}}", "refId": "A" },
+        { "expr": "histogram_quantile(0.99, sum by (le, rpc) (rate(inference_rpc_duration_seconds_bucket[5m])))", "legendFormat": "p99 {{rpc}}", "refId": "B" },
+        { "expr": "histogram_quantile(0.99, sum by (le) (rate(inference_job_duration_seconds_bucket[5m])))", "legendFormat": "p99 worker", "refId": "C" }
+      ],
+      "title": "Latency",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "id": 9,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "sum by (model) (inference_active_generations)", "legendFormat": "admitted {{model}}", "refId": "A" },
+        { "expr": "sum by (model) (inference_active_streams)", "legendFormat": "subscribers {{model}}", "refId": "B" },
+        { "expr": "sum by (model) (inference_inflight_jobs)", "legendFormat": "worker inflight {{model}}", "refId": "C" }
+      ],
+      "title": "Active generations and subscribers",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "id": 10,
+      "options": { "legend": { "displayMode": "list", "placement": "bottom" } },
+      "targets": [
+        { "expr": "sum by (model) (rate(inference_tokens_generated_total[1m]))", "legendFormat": "{{model}}", "refId": "A" },
+        { "expr": "sum(rate(inference_jobs_reclaimed_total[5m]))", "legendFormat": "reclaims/s", "refId": "B" },
+        { "expr": "sum by (reason) (rate(inference_admit_rejections_total[5m]))", "legendFormat": "reject {{reason}}", "refId": "C" }
+      ],
+      "title": "Tokens, reclaim, admission rejects",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "tags": ["inference"],
+  "templating": { "list": [] },
+  "time": { "from": "now-15m", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Inference — health and throughput",
+  "uid": "inference-core",
+  "version": 1
+}

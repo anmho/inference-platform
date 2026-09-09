@@ -22,8 +22,11 @@ services:
       CONFIG_FILE: /app/config/service.yaml
       VALKEY_URL: redis://valkey:6379
       MODEL_ENDPOINT: http://host.docker.internal:18000
+      ENGINE_METRICS_ADDR: 0.0.0.0:9091
     volumes:
       - ${CONFIG_FILE:-./config/local.yaml}:/app/config/service.yaml:ro
+    ports:
+      - "9091:9091"
     depends_on:
       - valkey
 
@@ -32,3 +35,42 @@ services:
     command: ["--save", "", "--appendonly", "no"]
     ports:
       - "6379:6379"
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.66.0
+    environment:
+      REDIS_ADDR: redis://valkey:6379
+    ports:
+      - "9121:9121"
+    depends_on:
+      - valkey
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - inference-frontend
+      - inference-engine
+      - redis-exporter
+
+  grafana:
+    image: grafana/grafana:11.1.4
+    environment:
+      PROM_URL: http://prometheus:9090
+      GRAFANA_DASHBOARDS: /var/lib/grafana/dashboards
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./ops/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus

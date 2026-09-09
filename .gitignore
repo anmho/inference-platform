@@ -18,11 +18,13 @@
 
 # Outputs
 outputs/
+benchmarks/
 *.log
 
 # Build
 dist/
 build/
+node_modules/
 
 # Runtime
 *.pid
