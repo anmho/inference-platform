@@ -1,0 +1,59 @@
+flowchart TB
+    Client["ConnectRPC client"]
+
+    subgraph DataPlane["Data plane"]
+        direction TB
+
+        subgraph Admit["Admit"]
+            FE["Frontend<br/>services/frontend"]
+            Budget["token-budget-engine"]
+            FE --- Budget
+        end
+
+        subgraph Valkey["Valkey"]
+            Jobs["Job Stream<br/>inference:requests"]
+            Results["Result Stream<br/>inference:results:{id}"]
+            Quota["Lua quota"]
+            Leases["Leases + status"]
+        end
+
+        subgraph Execute["Execute"]
+            Eng["Inference worker<br/>services/engine"]
+            Runtime["MLX via KServe or synthetic"]
+            Eng --> Runtime
+        end
+
+        FE -->|"admit, reserve, XADD"| Jobs
+        FE --> Quota
+        Jobs -->|"XREADGROUP + lease"| Eng
+        Eng --> Leases
+        Eng -->|"XADD events"| Results
+        Eng --> Quota
+        FE -->|"XREAD replay or live"| Results
+    end
+
+    subgraph ControlPlane["Control plane"]
+        direction TB
+
+        subgraph Source["Catalog"]
+            Catalog["Git YAML<br/>models/"]
+        end
+
+        subgraph Lifecycle["Lifecycle"]
+            CP["Control plane API<br/>services/control-plane"]
+            Temporal["Temporal<br/>load / drain / unload"]
+            CP --> Temporal
+        end
+
+        subgraph Actuator["Actuator"]
+            Agent["Host agent<br/>services/host-agent"]
+        end
+
+        Catalog --> CP
+        Temporal --> Agent
+    end
+
+    Client -->|"Generate / StreamGenerate / SubscribeGeneration"| FE
+    Client -.->|"LoadModel / DrainModel / UnloadModel"| CP
+    Temporal -.->|"readiness"| Runtime
+    Agent -.->|"spawn / stop owned PID"| Runtime

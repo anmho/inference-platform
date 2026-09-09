@@ -2,23 +2,26 @@
 
 Local-first LLM serving platform with a Rust data plane, a Rust inference worker, and a Go model-lifecycle control plane.
 
-See [docs/DESIGN.md](docs/DESIGN.md) and [CONTEXT.md](CONTEXT.md) for glossary, technology choices, and why Streams instead of Pub/Sub.
+Design and diagrams: [docs/DESIGN.md](docs/DESIGN.md). Glossary: [CONTEXT.md](CONTEXT.md). Decisions: [docs/decisions](docs/decisions).
 
-```mermaid
-flowchart LR
-    Client["ConnectRPC client"] --> Frontend["Data plane"]
-    Frontend --> Requests["Valkey Job Stream"]
-    Requests --> Engine["Inference worker"]
-    Engine --> KServe["KServe LLMInferenceService"]
-    KServe --> Adapter["Kubernetes MLX adapter"]
-    Adapter --> MLX["Host MLX on Apple Metal"]
-    Engine --> Results["Valkey Result Stream"]
-    Results --> Frontend
-    Control["Control plane"] --> Temporal["Temporal lifecycle"]
-    Temporal --> KServe
-    Temporal --> Agent["Host agent"]
-    Agent --> MLX
-```
+![System architecture](docs/diagrams/architecture.svg)
+
+[Mermaid source](docs/diagrams/architecture.mmd)
+
+## Components
+
+| Folder                                                         | Role                                                     |
+| -------------------------------------------------------------- | -------------------------------------------------------- |
+| [services/frontend](services/frontend)                         | Data plane — admit, publish job, read Result Stream      |
+| [services/engine](services/engine)                             | Inference worker — claim job, call runtime, write events |
+| [services/control-plane](services/control-plane)               | Catalog + Temporal load/drain/unload                     |
+| [services/host-agent](services/host-agent)                     | Only process that may spawn or kill host MLX             |
+| [libs/inference-streams](libs/inference-streams)               | Valkey keys, leases, cursors, Lua quota                  |
+| [libs/token-budget-engine](libs/token-budget-engine)           | In-process context fit check                             |
+| [libs/generation-quota-limiter](libs/generation-quota-limiter) | In-memory quota test double                              |
+| [proto](proto)                                                 | Public, wire, and lifecycle contracts                    |
+| [models](models)                                               | Git model catalog                                        |
+| [k8s](k8s)                                                     | Base + local overlay                                     |
 
 ## Request path
 
@@ -38,6 +41,8 @@ Outside the token hot path: git-managed catalog, ConnectRPC load/drain/unload, T
 
 ```bash
 make start
+make observe-up
+make benchmark
 make bench
 make valkey-test
 make test
@@ -45,5 +50,21 @@ make compose-up
 ```
 
 Default config is `config/local.yaml` (MLX). Use `config/synthetic.yaml` when Metal is not available.
+
+## Observe and benchmark
+
+One model at a time (whatever `CONFIG_FILE` / `MODEL` names). Dashboard: health, RPC throughput, active generations, token rate, latency, admission rejects.
+
+```bash
+# host binaries + Grafana/Prometheus scraping localhost
+CONFIG_FILE=./config/synthetic.yaml cargo run -q -p inference-engine
+CONFIG_FILE=./config/synthetic.yaml cargo run -q -p inference-frontend --bin inference-frontend
+make observe-up
+CONFIG_FILE=./config/synthetic.yaml make benchmark
+```
+
+Open http://127.0.0.1:3000/d/inference-core (anonymous admin). Prometheus is :9090. Worker metrics are :9091. Frontend metrics are `GET /metrics`.
+
+`make observe-up` uses Docker when the daemon is up, otherwise it downloads Prometheus and Grafana onto the host. `make compose-up` starts the same dashboard next to the stack.
 
 GKE overlays are omitted on purpose. Cloud is a later overlay + URI swap, not a rewrite.

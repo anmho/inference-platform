@@ -1,0 +1,24 @@
+sequenceDiagram
+    participant Op as Operator
+    participant CP as Control plane
+    participant T as Temporal
+    participant Agent as Host agent
+    participant KServe as KServe adapter
+    participant MLX as Host MLX
+
+    Op->>CP: LoadModel(model_id)
+    CP->>CP: catalog lookup only
+    CP->>T: LoadModelWorkflow
+    T->>Agent: EnsureModel
+    Agent->>MLX: spawn catalogued mlx_lm.server
+    T->>KServe: GET /health on ClusterIP
+    KServe-->>T: ready
+    T-->>CP: ModelOperation
+
+    Op->>CP: DrainModel
+    T->>Agent: DrainModel
+    Note over Agent: stop new work, keep process
+
+    Op->>CP: UnloadModel
+    T->>Agent: DrainModel then StopModel
+    Agent->>MLX: kill only owned PID

@@ -1,0 +1,16 @@
+sequenceDiagram
+    participant Client
+    participant FE as Data plane
+    participant Results as Result Stream
+    participant Eng as Inference worker
+
+    Note over Eng,Results: Worker keeps XADDing whether anyone is subscribed
+    Client->>FE: StreamGenerate (first connection)
+    FE->>Results: XREAD from 0-0
+    Results-->>Client: events … then disconnect
+    Client->>FE: SubscribeGeneration(request_id, after_event_id)
+    FE->>Results: XREAD strictly after cursor
+    Results-->>FE: replay retained chunks
+    FE-->>Client: GenerationEvent…
+    Results-->>FE: live until terminal
+    FE-->>Client: terminal=true

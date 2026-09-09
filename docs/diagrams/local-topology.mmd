@@ -1,0 +1,23 @@
+flowchart TB
+    subgraph Host["Mac host"]
+        Agent["host-agent :19000"]
+        MLX["mlx_lm.server :18000"]
+        Agent --> MLX
+    end
+
+    subgraph Minikube["Minikube profile inference"]
+        FE["frontend"]
+        Eng["engine"]
+        CP["control-plane"]
+        Valkey["Valkey"]
+        Temporal["Temporal"]
+        Adapter["KServe socat<br/>host.minikube.internal:18000"]
+        FE --- Valkey
+        Eng --- Valkey
+        Eng --> Adapter
+        CP --- Temporal
+        Temporal --> Adapter
+    end
+
+    CP -.-> Agent
+    Adapter --> MLX

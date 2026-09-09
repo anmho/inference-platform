@@ -1,0 +1,13 @@
+{
+  "deterministicIds": true,
+  "deterministicIDSeed": "inference-platform-diagrams",
+  "fontFamily": "Arial, Helvetica, sans-serif",
+  "flowchart": {
+    "curve": "linear",
+    "htmlLabels": true,
+    "padding": 16,
+    "useMaxWidth": false
+  },
+  "look": "classic",
+  "theme": "neutral"
+}

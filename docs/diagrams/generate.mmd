@@ -1,0 +1,31 @@
+sequenceDiagram
+    participant Client
+    participant FE as Data plane
+    participant Budget as Budget engine
+    participant Valkey as Valkey
+    participant Eng as Inference worker
+    participant Runtime as MLX or synthetic
+
+    Client->>FE: Generate or StreamGenerate
+    FE->>FE: API key
+    FE->>Budget: StrictReject(prompt + max_tokens vs context)
+    alt over context
+        Budget-->>FE: reject
+        FE-->>Client: error
+    else admitted
+        FE->>Valkey: reserve_quota (Lua)
+        FE->>Valkey: XADD GenerationJob → inference:requests
+        FE-->>Client: request_id (stream starts, or collect until terminal)
+        Valkey->>Eng: XREADGROUP
+        Eng->>Valkey: acquire lease
+        Eng->>Runtime: OpenAI-compatible generate
+        loop tokens
+            Runtime-->>Eng: delta
+            Eng->>Valkey: XADD TokenChunk → inference:results:{id}
+            Valkey-->>FE: XREAD
+            FE-->>Client: GenerationEvent
+        end
+        Eng->>Valkey: reconcile_quota, XADD terminal, XACK
+        Valkey-->>FE: XREAD terminal
+        FE-->>Client: GenerationEvent terminal=true
+    end

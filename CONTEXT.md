@@ -62,3 +62,11 @@ _Avoid_: Calling SubscribeGeneration a cache read
 
 **Model runtime**:
 What the inference worker HTTP-calls (host MLX behind KServe, or synthetic).
+
+**Dashboard**:
+Grafana `inference-core`. Health, RPC throughput, active generations, token rate. One configured model at a time.
+_Avoid_: Multi-model comparison, traces
+
+**Benchmark**:
+`make benchmark`. k6 against that single model so the dashboard moves.
+_Avoid_: Saturating every model at once

@@ -1,0 +1,9 @@
+flowchart LR
+    Req["GenerateRequest"] --> Auth["API key"]
+    Auth --> Budget["Budget<br/>in-process StrictReject"]
+    Budget -->|"prompt + max_tokens > context"| Reject["Reject"]
+    Budget -->|"fits"| Quota["Quota<br/>Valkey Lua reserve"]
+    Quota -->|"minute bucket full"| Reject
+    Quota -->|"reserved"| Publish["XADD job"]
+    Publish --> Worker["Worker generates"]
+    Worker --> Reconcile["reconcile reserved − actual<br/>or cancel on failure"]

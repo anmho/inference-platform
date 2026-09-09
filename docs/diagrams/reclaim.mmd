@@ -1,0 +1,13 @@
+sequenceDiagram
+    participant Jobs as Job Stream
+    participant EngA as Inference worker A
+    participant EngB as Inference worker B
+    participant Lease as Lease key
+
+    Jobs->>EngA: XREADGROUP claim
+    EngA->>Lease: acquire engine-A:attempt-1
+    EngA->>EngA: heartbeat every 20s
+    Note over EngA: process dies
+    EngB->>Jobs: XAUTOCLAIM stale pending
+    EngB->>Lease: acquire engine-B:attempt-2
+    EngB->>Jobs: XACK after its own terminal write
