@@ -6,4 +6,5 @@ RUN cargo build --release -p inference-engine --bin inference-engine
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/target/release/inference-engine /usr/local/bin/inference-engine
+EXPOSE 9091
 CMD ["inference-engine"]

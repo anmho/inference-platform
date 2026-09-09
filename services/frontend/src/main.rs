@@ -1,4 +1,13 @@
-use std::{collections::HashSet, env, fs, net::SocketAddr, time::Duration};
+use std::{
+    collections::HashSet,
+    env, fs,
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use async_stream::stream;
@@ -10,6 +19,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use metrics::{counter, gauge, histogram};
+use metrics_exporter_prometheus::PrometheusBuilder;
 use bytes::{BufMut, Bytes, BytesMut};
 use inference_streams::{
     QuotaLimits, SCHEMA_VERSION, StreamsClient, StreamsConfig,
@@ -27,6 +38,10 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 use tracing::{error, info};
 use uuid::Uuid;
 
+const LATENCY_BUCKETS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
+
 #[derive(Clone)]
 struct AppState {
     streams: StreamsClient,
@@ -34,6 +49,8 @@ struct AppState {
     api_keys: HashSet<String>,
     quota: QuotaLimits,
     generation_timeout: Duration,
+    active_generations: Arc<AtomicU64>,
+    active_streams: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,10 +193,27 @@ async fn main() -> Result<()> {
             generated_tokens_per_minute: config.quota.generated_tokens_per_minute,
         },
         generation_timeout: Duration::from_secs(config.streams.generation_timeout_seconds),
+        active_generations: Arc::new(AtomicU64::new(0)),
+        active_streams: Arc::new(AtomicU64::new(0)),
     };
+
+    let metrics = PrometheusBuilder::new()
+        .set_buckets(LATENCY_BUCKETS)
+        .context("prometheus histogram buckets")?
+        .install_recorder()
+        .context("install prometheus recorder")?;
+    gauge!("inference_up", "service" => "frontend", "model" => state.model.id.clone()).set(1.0);
 
     let app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
+        .route("/readyz", get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            get(move || {
+                let metrics = metrics.clone();
+                async move { metrics.render() }
+            }),
+        )
         .route(
             "/inference.v1.InferenceService/Generate",
             post(rpc_generate),
@@ -205,15 +239,27 @@ async fn main() -> Result<()> {
 }
 
 async fn rpc_generate(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let started = Instant::now();
+    let model = state.model.id.clone();
     let request = match GenerateRequest::decode(body) {
         Ok(request) => request,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => {
+            let response = error_response(StatusCode::BAD_REQUEST, error.to_string());
+            observe_rpc("Generate", &model, response.status(), started);
+            return response;
+        }
     };
     let admission = match admit_and_dispatch(&state, &headers, request).await {
         Ok(admission) => admission,
-        Err(response) => return response,
+        Err(response) => {
+            observe_rpc("Generate", &model, response.status(), started);
+            return response;
+        }
     };
-    collect_generation(state, admission).await
+    let _active = Active::new(&state.active_generations, "inference_active_generations", &model);
+    let response = collect_generation(state, admission).await;
+    observe_rpc("Generate", &model, response.status(), started);
+    response
 }
 
 async fn rpc_stream_generate(
@@ -221,15 +267,31 @@ async fn rpc_stream_generate(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let started = Instant::now();
+    let model = state.model.id.clone();
     let request = match GenerateRequest::decode(body) {
         Ok(request) => request,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => {
+            let response = error_response(StatusCode::BAD_REQUEST, error.to_string());
+            observe_rpc("StreamGenerate", &model, response.status(), started);
+            return response;
+        }
     };
     let admission = match admit_and_dispatch(&state, &headers, request).await {
         Ok(admission) => admission,
-        Err(response) => return response,
+        Err(response) => {
+            observe_rpc("StreamGenerate", &model, response.status(), started);
+            return response;
+        }
     };
-    stream_generation(state, admission.request_id, None)
+    observe_rpc("StreamGenerate", &model, StatusCode::OK, started);
+    stream_generation(
+        state,
+        admission.request_id,
+        None,
+        "StreamGenerate",
+        true,
+    )
 }
 
 async fn rpc_subscribe_generation(
@@ -237,29 +299,49 @@ async fn rpc_subscribe_generation(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let started = Instant::now();
+    let model = state.model.id.clone();
     if let Err(response) = authenticate(&state, &headers) {
+        observe_rpc("SubscribeGeneration", &model, response.status(), started);
         return *response;
     }
     let request = match SubscribeGenerationRequest::decode(body) {
         Ok(request) => request,
-        Err(error) => return error_response(StatusCode::BAD_REQUEST, error.to_string()),
+        Err(error) => {
+            let response = error_response(StatusCode::BAD_REQUEST, error.to_string());
+            observe_rpc("SubscribeGeneration", &model, response.status(), started);
+            return response;
+        }
     };
     if request.request_id.is_empty() {
-        return error_response(StatusCode::BAD_REQUEST, "request_id is required");
+        let response = error_response(StatusCode::BAD_REQUEST, "request_id is required");
+        observe_rpc("SubscribeGeneration", &model, response.status(), started);
+        return response;
     }
     let cursor = request.after_event_id.filter(|value| !value.is_empty());
     if cursor
         .as_deref()
         .is_some_and(|value| !valid_stream_id(value))
     {
-        return error_response(StatusCode::BAD_REQUEST, "invalid after_event_id");
+        let response = error_response(StatusCode::BAD_REQUEST, "invalid after_event_id");
+        observe_rpc("SubscribeGeneration", &model, response.status(), started);
+        return response;
     }
     match state.streams.status(&request.request_id).await {
-        Ok(Some(_)) => stream_generation(state, request.request_id, cursor),
-        Ok(None) => error_response(StatusCode::NOT_FOUND, "generation is unknown or expired"),
+        Ok(Some(_)) => {
+            observe_rpc("SubscribeGeneration", &model, StatusCode::OK, started);
+            stream_generation(state, request.request_id, cursor, "SubscribeGeneration", false)
+        }
+        Ok(None) => {
+            let response = error_response(StatusCode::NOT_FOUND, "generation is unknown or expired");
+            observe_rpc("SubscribeGeneration", &model, response.status(), started);
+            response
+        }
         Err(error) => {
             error!(%error, "failed to inspect generation");
-            error_response(StatusCode::BAD_GATEWAY, "failed to inspect generation")
+            let response = error_response(StatusCode::BAD_GATEWAY, "failed to inspect generation");
+            observe_rpc("SubscribeGeneration", &model, response.status(), started);
+            response
         }
     }
 }
@@ -278,6 +360,7 @@ async fn admit_and_dispatch(
         request.model.clone()
     };
     if model != state.model.id {
+        counter!("inference_admit_rejections_total", "reason" => "unknown_model", "model" => model.clone()).increment(1);
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "model is not registered",
@@ -299,6 +382,7 @@ async fn admit_and_dispatch(
     )
     .map_err(|error| error_response(StatusCode::BAD_REQUEST, error.to_string()))?;
     if !budget.admitted {
+        counter!("inference_admit_rejections_total", "reason" => "budget", "model" => model.clone()).increment(1);
         return Err(error_response(StatusCode::BAD_REQUEST, budget.reason));
     }
 
@@ -311,7 +395,10 @@ async fn admit_and_dispatch(
             state.quota,
         )
         .await
-        .map_err(|error| error_response(StatusCode::TOO_MANY_REQUESTS, error.to_string()))?;
+        .map_err(|error| {
+            counter!("inference_admit_rejections_total", "reason" => "quota", "model" => model.clone()).increment(1);
+            error_response(StatusCode::TOO_MANY_REQUESTS, error.to_string())
+        })?;
     let request_id = Uuid::new_v4().to_string();
     let runtime_request = RuntimeRequest {
         model: model.clone(),
@@ -414,14 +501,17 @@ async fn collect_generation(state: AppState, admission: Admission) -> Response {
             }
         }
     };
+    let model = state.model.id.clone();
     let body = GenerateResponse {
         request_id: admission.request_id,
-        model: state.model.id,
+        model,
         text,
         prompt_tokens: admission.prompt_tokens,
         generated_tokens,
         finish_reason,
     };
+    counter!("inference_tokens_generated_total", "model" => state.model.id.clone(), "rpc" => "Generate")
+        .increment(generated_tokens);
     let mut response = Response::new(Body::from(encode_proto(&body)));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -438,8 +528,25 @@ async fn collect_generation(state: AppState, admission: Admission) -> Response {
     response
 }
 
-fn stream_generation(state: AppState, request_id: String, cursor: Option<String>) -> Response {
+fn stream_generation(
+    state: AppState,
+    request_id: String,
+    cursor: Option<String>,
+    rpc: &'static str,
+    started_generation: bool,
+) -> Response {
+    let model = state.model.id.clone();
+    let generation_guard = started_generation.then(|| {
+        Active::new(
+            &state.active_generations,
+            "inference_active_generations",
+            &model,
+        )
+    });
+    let stream_guard = Active::new(&state.active_streams, "inference_active_streams", &model);
     let body_stream = stream! {
+        let _generation_guard = generation_guard;
+        let _stream_guard = stream_guard;
         let mut subscription = match state.streams.subscribe(&request_id, cursor.as_deref()).await {
             Ok(Some(subscription)) => subscription,
             Ok(None) => {
@@ -484,6 +591,10 @@ fn stream_generation(state: AppState, request_id: String, cursor: Option<String>
                                 prompt_tokens: done.prompt_tokens,
                                 terminal: true,
                             };
+                            if started_generation {
+                                counter!("inference_tokens_generated_total", "model" => state.model.id.clone(), "rpc" => rpc)
+                                    .increment(done.generated_tokens);
+                            }
                             yield Ok(connect_envelope(&event, false));
                             return;
                         }
@@ -523,6 +634,38 @@ fn stream_generation(state: AppState, request_id: String, cursor: Option<String>
         HeaderValue::from_static("application/connect+proto"),
     );
     response
+}
+
+struct Active {
+    count: Arc<AtomicU64>,
+    name: &'static str,
+    model: String,
+}
+
+impl Active {
+    fn new(count: &Arc<AtomicU64>, name: &'static str, model: &str) -> Self {
+        let value = count.fetch_add(1, Ordering::Relaxed) + 1;
+        gauge!(name, "model" => model.to_string()).set(value as f64);
+        Self {
+            count: count.clone(),
+            name,
+            model: model.to_string(),
+        }
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        let previous = self.count.fetch_sub(1, Ordering::Relaxed);
+        gauge!(self.name, "model" => self.model.clone()).set(previous.saturating_sub(1) as f64);
+    }
+}
+
+fn observe_rpc(rpc: &'static str, model: &str, status: StatusCode, started: Instant) {
+    counter!("inference_rpc_requests_total", "rpc" => rpc, "model" => model.to_string(), "status" => status.as_u16().to_string())
+        .increment(1);
+    histogram!("inference_rpc_duration_seconds", "rpc" => rpc, "model" => model.to_string())
+        .record(started.elapsed().as_secs_f64());
 }
 
 fn authenticate(

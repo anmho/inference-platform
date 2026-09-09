@@ -1,7 +1,17 @@
-use std::{env, fs, time::Duration};
+use std::{
+    env, fs,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use metrics::{counter, gauge, histogram};
+use metrics_exporter_prometheus::PrometheusBuilder;
 use inference_streams::{
     SCHEMA_VERSION, StreamsClient, StreamsConfig,
     wire::{
@@ -13,6 +23,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
+
+const LATENCY_BUCKETS: &[f64] = &[
+    0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
+];
 
 #[derive(Clone)]
 struct EngineConfig {
@@ -139,14 +153,34 @@ async fn main() -> Result<()> {
             .build()?,
     };
 
-    info!(engine_id = %worker_id, model = %config.model, endpoint = %config.endpoint, backend = ?config.backend, "inference engine started");
+    let metrics_addr: SocketAddr = env::var("ENGINE_METRICS_ADDR")
+        .unwrap_or_else(|_| "0.0.0.0:9091".into())
+        .parse()
+        .context("invalid ENGINE_METRICS_ADDR")?;
+    PrometheusBuilder::new()
+        .set_buckets(LATENCY_BUCKETS)
+        .context("prometheus histogram buckets")?
+        .with_http_listener(metrics_addr)
+        .install()
+        .context("install prometheus exporter")?;
+    gauge!("inference_up", "service" => "engine", "model" => config.model.clone()).set(1.0);
+    let inflight = Arc::new(AtomicU64::new(0));
+
+    info!(engine_id = %worker_id, model = %config.model, endpoint = %config.endpoint, backend = ?config.backend, %metrics_addr, "inference engine started");
     loop {
         let consumed = match consumer.next(Duration::from_secs(5)).await {
             Ok(Some(job)) => Some(job),
             Ok(None) => {
-                consumer
+                if let Some(reclaimed) = consumer
                     .reclaim_stale(Duration::from_secs(service.streams.reclaim_idle_seconds))
                     .await?
+                {
+                    counter!("inference_jobs_reclaimed_total", "model" => config.model.clone())
+                        .increment(1);
+                    Some(reclaimed)
+                } else {
+                    None
+                }
             }
             Err(error) => {
                 warn!(%error, "request subscription interrupted; reconnecting consumer");
@@ -159,15 +193,24 @@ async fn main() -> Result<()> {
             continue;
         };
         let entry_id = consumed.entry_id.clone();
-        match run_job(&streams, &config, &worker_id, consumed.job).await {
+        let started = Instant::now();
+        match run_job(&streams, &config, &worker_id, consumed.job, &inflight).await {
             Ok(JobDisposition::Acknowledge) => {
                 let acknowledged = consumer.acknowledge(&entry_id).await?;
+                counter!("inference_jobs_total", "model" => config.model.clone(), "result" => "ack")
+                    .increment(1);
+                histogram!("inference_job_duration_seconds", "model" => config.model.clone())
+                    .record(started.elapsed().as_secs_f64());
                 info!(%entry_id, acknowledged, "completed inference job");
             }
             Ok(JobDisposition::Pending) => {
+                counter!("inference_jobs_total", "model" => config.model.clone(), "result" => "pending")
+                    .increment(1);
                 info!(%entry_id, "job is owned by another live engine");
             }
             Err(error) => {
+                counter!("inference_jobs_total", "model" => config.model.clone(), "result" => "error")
+                    .increment(1);
                 error!(%entry_id, %error, "job failed before terminal event; leaving it pending");
             }
         }
@@ -184,6 +227,7 @@ async fn run_job(
     config: &EngineConfig,
     engine_id: &str,
     job: wire::GenerationJob,
+    inflight: &Arc<AtomicU64>,
 ) -> Result<JobDisposition> {
     if job.deadline_unix_ms > 0 && unix_ms() > job.deadline_unix_ms {
         streams.cancel_quota(&job.reservation_id).await?;
@@ -210,15 +254,21 @@ async fn run_job(
     if !streams.acquire_lease(&job.request_id, &lease_owner).await? {
         return Ok(JobDisposition::Pending);
     }
+    let inflight_now = inflight.fetch_add(1, Ordering::Relaxed) + 1;
+    gauge!("inference_inflight_jobs", "model" => config.model.clone()).set(inflight_now as f64);
     let (stop_heartbeat, heartbeat_done) =
         spawn_lease_heartbeat(streams.clone(), job.request_id.clone(), lease_owner.clone());
     let result = execute_attempt(streams, config, &job, &attempt_id).await;
     let _ = stop_heartbeat.send(());
     let _ = heartbeat_done.await;
     streams.release_lease(&job.request_id, &lease_owner).await?;
+    let inflight_now = inflight.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+    gauge!("inference_inflight_jobs", "model" => config.model.clone()).set(inflight_now as f64);
 
     match result {
         Ok(usage) => {
+            counter!("inference_tokens_generated_total", "model" => config.model.clone(), "rpc" => "engine")
+                .increment(usage.generated_tokens);
             streams
                 .reconcile_quota(&job.reservation_id, usage.generated_tokens)
                 .await?;
